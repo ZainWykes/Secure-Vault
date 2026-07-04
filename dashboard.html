@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+{% block title %}Security Monitor — SecureVault{% endblock %}
+{% block content %}
+<div class="topbar">
+  <div class="auth-brand">
+    <div class="mark">SV</div>
+    <span>Security Monitor</span>
+  </div>
+  <div class="topbar-actions">
+    <span class="pill" id="user-pill">...</span>
+    <span class="pill" id="live-pill">● live</span>
+    <button class="btn-ghost" id="logout-btn">Sign out</button>
+  </div>
+</div>
+
+<div class="dash-header">
+  <h1>Suspicious activity</h1>
+  <p class="subtitle">Every request is scanned. Anything that matches a known attack pattern lands here with full metadata.</p>
+</div>
+
+<div class="signal-strip-wrap">
+  <div class="signal-strip-label">Signal — last 60 events, oldest → newest</div>
+  <div class="signal-strip" id="signal-strip"></div>
+</div>
+
+<div class="stat-row" id="stat-row">
+  <div class="stat-card"><div class="label">Events (24h)</div><div class="value" id="stat-total">–</div></div>
+  <div class="stat-card"><div class="label">Unreviewed</div><div class="value amber" id="stat-unreviewed">–</div></div>
+  <div class="stat-card"><div class="label">High / Critical</div><div class="value red" id="stat-highsev">–</div></div>
+  <div class="stat-card"><div class="label">Top source IP</div><div class="value teal" id="stat-topip" style="font-size:15px;">–</div></div>
+</div>
+
+<div class="filters">
+  <select id="filter-severity">
+    <option value="">All severities</option>
+    <option value="low">Low</option>
+    <option value="medium">Medium</option>
+    <option value="high">High</option>
+    <option value="critical">Critical</option>
+  </select>
+  <select id="filter-type">
+    <option value="">All event types</option>
+    <option value="SQLI_ATTEMPT">SQLI_ATTEMPT</option>
+    <option value="XSS_ATTEMPT">XSS_ATTEMPT</option>
+    <option value="PATH_TRAVERSAL_ATTEMPT">PATH_TRAVERSAL_ATTEMPT</option>
+    <option value="COMMAND_INJECTION_ATTEMPT">COMMAND_INJECTION_ATTEMPT</option>
+    <option value="BRUTE_FORCE_LOGIN">BRUTE_FORCE_LOGIN</option>
+    <option value="ACCOUNT_LOCKOUT">ACCOUNT_LOCKOUT</option>
+    <option value="AUTH_FAILURE">AUTH_FAILURE</option>
+    <option value="INVALID_OR_REVOKED_TOKEN">INVALID_OR_REVOKED_TOKEN</option>
+    <option value="RATE_LIMIT_EXCEEDED">RATE_LIMIT_EXCEEDED</option>
+    <option value="SUSPICIOUS_USER_AGENT">SUSPICIOUS_USER_AGENT</option>
+    <option value="PRIVILEGE_ESCALATION_ATTEMPT">PRIVILEGE_ESCALATION_ATTEMPT</option>
+  </select>
+  <input type="text" id="filter-ip" placeholder="Filter by source IP">
+  <select id="filter-reviewed">
+    <option value="">Reviewed + Unreviewed</option>
+    <option value="false">Unreviewed only</option>
+    <option value="true">Reviewed only</option>
+  </select>
+  <button class="btn-ghost" id="apply-filters">Apply</button>
+</div>
+
+<div class="events-panel">
+  <table class="events-table">
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Severity</th>
+        <th>Type</th>
+        <th>Source IP</th>
+        <th>User agent</th>
+        <th>Endpoint</th>
+        <th>Matched rule</th>
+        <th>Payload snippet</th>
+        <th>User</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody id="events-body"></tbody>
+  </table>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+requireAuth();
+
+async function loadMe() {
+  const res = await apiFetch('/api/auth/me');
+  if (!res.ok) { window.location.href = '/login'; return; }
+  const user = await res.json();
+  if (user.role !== 'admin') { window.location.href = '/app'; return; }
+  document.getElementById('user-pill').textContent = `${user.username} · admin`;
+}
+
+function severityWeight(sev) {
+  return { low: 8, medium: 16, high: 28, critical: 40 }[sev] || 8;
+}
+
+async function loadStats() {
+  const res = await apiFetch('/api/security/stats');
+  if (!res.ok) return;
+  const s = await res.json();
+  document.getElementById('stat-total').textContent = s.total_events_24h;
+  document.getElementById('stat-unreviewed').textContent = s.unreviewed_total;
+  const highsev = (s.by_severity.high || 0) + (s.by_severity.critical || 0);
+  document.getElementById('stat-highsev').textContent = highsev;
+  const topIp = s.top_source_ips[0];
+  document.getElementById('stat-topip').textContent = topIp ? `${topIp.ip} (${topIp.count})` : '—';
+}
+
+function renderSignalStrip(events) {
+  const strip = document.getElementById('signal-strip');
+  strip.innerHTML = '';
+  const recent = events.slice().reverse().slice(-60);
+  recent.forEach(ev => {
+    const tick = document.createElement('div');
+    tick.className = `signal-tick sev-${ev.severity}`;
+    tick.style.height = severityWeight(ev.severity) + 'px';
+    tick.title = `${ev.event_type} · ${ev.severity} · ${ev.source_ip} · ${ev.timestamp}`;
+    strip.appendChild(tick);
+  });
+  if (!recent.length) {
+    strip.innerHTML = '<div class="empty-state" style="padding:8px;">No recent events — all quiet.</div>';
+  }
+}
+
+function buildQuery() {
+  const params = new URLSearchParams();
+  const sev = document.getElementById('filter-severity').value;
+  const type = document.getElementById('filter-type').value;
+  const ip = document.getElementById('filter-ip').value.trim();
+  const reviewed = document.getElementById('filter-reviewed').value;
+  if (sev) params.set('severity', sev);
+  if (type) params.set('event_type', type);
+  if (ip) params.set('ip', ip);
+  if (reviewed) params.set('reviewed', reviewed);
+  params.set('per_page', '100');
+  return params.toString();
+}
+
+async function loadEvents() {
+  const res = await apiFetch('/api/security/events?' + buildQuery());
+  if (!res.ok) return;
+  const data = await res.json();
+  renderSignalStrip(data.events);
+  const body = document.getElementById('events-body');
+  body.innerHTML = '';
+  if (!data.events.length) {
+    body.innerHTML = '<tr><td colspan="10"><div class="empty-state">No matching events.</div></td></tr>';
+    return;
+  }
+  data.events.forEach(ev => {
+    const tr = document.createElement('tr');
+    const time = new Date(ev.timestamp).toLocaleString();
+    tr.innerHTML = `
+      <td>${escapeHtml(time)}</td>
+      <td><span class="sev-badge ${ev.severity}">${escapeHtml(ev.severity)}</span></td>
+      <td>${escapeHtml(ev.event_type)}</td>
+      <td>${escapeHtml(ev.source_ip)}</td>
+      <td class="snippet" title="${escapeHtml(ev.user_agent || '')}">${escapeHtml(ev.user_agent || '—')}</td>
+      <td>${escapeHtml(ev.http_method || '')} ${escapeHtml(ev.endpoint || '')}</td>
+      <td class="snippet" title="${escapeHtml(ev.matched_rule || '')}">${escapeHtml(ev.matched_rule || '—')}</td>
+      <td class="snippet" title="${escapeHtml(ev.payload_snippet || '')}">${escapeHtml(ev.payload_snippet || '—')}</td>
+      <td>${escapeHtml(ev.username_attempted || ev.user_id || '—')}</td>
+      <td><button class="review-btn" data-id="${ev.id}" ${ev.reviewed ? 'disabled' : ''}>${ev.reviewed ? 'Reviewed' : 'Mark reviewed'}</button></td>
+    `;
+    body.appendChild(tr);
+  });
+
+  document.querySelectorAll('.review-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-id');
+      await apiFetch(`/api/security/events/${id}/review`, { method: 'POST', body: JSON.stringify({ notes: '' }) });
+      loadEvents();
+      loadStats();
+    });
+  });
+}
+
+document.getElementById('apply-filters').addEventListener('click', loadEvents);
+document.getElementById('logout-btn').addEventListener('click', async () => {
+  await apiFetch('/api/auth/logout', { method: 'POST' });
+  TokenStore.clear();
+  window.location.href = '/login';
+});
+
+loadMe();
+loadStats();
+loadEvents();
+setInterval(() => { loadStats(); loadEvents(); }, 8000); // near-live polling
+</script>
+{% endblock %}
